@@ -28,12 +28,12 @@ jobs:
       - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
         with:
           enable-cache: true
-          cache-dependency-glob: pyproject.toml
+          cache-dependency-glob: |
+            pyproject.toml
+            uv.lock
       - name: Install system dependencies
         run: sudo apt update && sudo apt install gettext
-      - name: Install pretix
-        run: uv pip install --system pretix
-      - name: Install Dependencies
-        run: uv pip install --system pytest pytest-django pytest-cov -e .
+      - name: Install Python dependencies
+        run: uv sync --locked --group dev
       - name: Run callback security tests with coverage
-        run: pytest --cov=pretix_discourse_auth.backend --cov=pretix_discourse_auth.views --cov-report=term-missing --cov-fail-under=60 tests
+        run: uv run pytest --cov=pretix_discourse_auth.backend --cov=pretix_discourse_auth.views --cov-report=term-missing --cov-fail-under=60 tests

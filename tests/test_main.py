@@ -5,10 +5,11 @@ import hashlib
 import hmac
 import pytest
 import time
+from contextlib import nullcontext
 from django.test import RequestFactory
 from types import SimpleNamespace
 from unittest.mock import Mock
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, parse_qsl, urlencode, urlparse
 
 from pretix_discourse_auth import backend, views
 from pretix_discourse_auth.backend import CITY_TEAM_NAME_BY_SLUG
@@ -557,3 +558,337 @@ def test_every_existing_privileged_user_requires_discord_2fa(
     assert views.return_view(request) == ("redirect", "/login/")
     admin_api.assert_not_called()
     views.User.objects.get_or_create_for_backend.assert_not_called()
+
+
+def test_forum_checkout_session_is_bound_to_active_customer_and_organizer():
+    event = SimpleNamespace(organizer_id=7)
+    customer = SimpleNamespace(
+        is_active=True,
+        organizer_id=7,
+        external_identifier=backend.forum_customer_identifier(EXTERNAL_ID),
+    )
+    request = SimpleNamespace(
+        customer=customer,
+        session={
+            backend.checkout_auth_session_key(7): backend.forum_customer_identifier(
+                EXTERNAL_ID
+            )
+        },
+    )
+
+    assert backend.has_forum_checkout_auth(request, event)
+
+    request.session[backend.checkout_auth_session_key(7)] = "another-user"
+    assert not backend.has_forum_checkout_auth(request, event)
+
+    request.session[backend.checkout_auth_session_key(7)] = (
+        backend.forum_customer_identifier(EXTERNAL_ID)
+    )
+    customer.organizer_id = 8
+    assert not backend.has_forum_checkout_auth(request, event)
+
+    customer.organizer_id = 7
+    customer.is_active = False
+    assert not backend.has_forum_checkout_auth(request, event)
+
+
+@pytest.mark.parametrize(
+    "canonical_url",
+    [
+        "/ansible-meetups/my-event/checkout/discourse_sso",
+        "https://tickets.example.org/my-event/checkout/discourse_sso",
+    ],
+)
+def test_checkout_return_url_accepts_server_generated_path_and_event_domain(
+    monkeypatch, canonical_url
+):
+    event = SimpleNamespace()
+    monkeypatch.setattr(views, "eventreverse", Mock(return_value=canonical_url))
+
+    assert views._is_checkout_step_url(event, canonical_url, "")
+
+
+def test_checkout_return_url_rejects_unexpected_external_url(monkeypatch):
+    event = SimpleNamespace()
+    monkeypatch.setattr(
+        views,
+        "eventreverse",
+        Mock(
+            return_value="https://tickets.example.org/my-event/checkout/discourse_sso"
+        ),
+    )
+
+    assert not views._is_checkout_step_url(event, "https://evil.example/checkout", "")
+
+
+def test_checkout_return_url_keeps_widget_namespace(monkeypatch):
+    event = SimpleNamespace()
+    reverse = Mock(
+        return_value="/ansible-meetups/my-event/w/opaque/checkout/discourse_sso"
+    )
+    monkeypatch.setattr(views, "eventreverse", reverse)
+
+    assert views._is_checkout_step_url(
+        event,
+        "/ansible-meetups/my-event/w/opaque/checkout/discourse_sso",
+        "opaque",
+    )
+    reverse.assert_called_once_with(
+        event,
+        "presale:event.checkout",
+        kwargs={"step": "discourse_sso", "cart_namespace": "opaque"},
+    )
+
+
+def test_checkout_start_preserves_cart_and_creates_signed_forum_request(
+    callback_harness, monkeypatch
+):
+    next_url = "/ansible-meetups/test/checkout/discourse_sso"
+    request = RequestFactory().get(
+        "/_discourse/checkout/start/",
+        {
+            "organizer": "ansible-meetups",
+            "event": "test",
+            "next": next_url,
+        },
+    )
+    request.session = Session(
+        current_cart_event_10="cart-id",
+        carts={"cart-id": {}},
+    )
+    organizer = SimpleNamespace(pk=1, slug="ansible-meetups")
+    event = SimpleNamespace(
+        pk=10,
+        organizer=organizer,
+        settings=SimpleNamespace(get=Mock(return_value=True)),
+    )
+    monkeypatch.setattr(views.Organizer.objects, "get", Mock(return_value=organizer))
+    monkeypatch.setattr(views.Event.objects, "get", Mock(return_value=event))
+    monkeypatch.setattr(
+        views,
+        "reverse",
+        lambda _name: "/_discourse/checkout/return/",
+    )
+    monkeypatch.setattr(
+        views,
+        "eventreverse",
+        Mock(return_value=next_url),
+    )
+    monkeypatch.setattr(
+        views.CartPosition.objects,
+        "filter",
+        Mock(return_value=SimpleNamespace(exists=Mock(return_value=True))),
+    )
+
+    result = views.checkout_start(request)
+
+    assert result[0] == "redirect"
+    assert result[1].startswith("https://forum.example.org/session/sso_provider?")
+    assert request.session["discourse_checkout_sso_event_id"] == event.pk
+    assert request.session["discourse_checkout_sso_organizer_id"] == organizer.pk
+    assert request.session["discourse_checkout_sso_cart_id"] == "cart-id"
+    assert request.session["discourse_checkout_sso_next"] == next_url
+    query = parse_qs(urlparse(result[1]).query)
+    payload = base64.b64decode(query["sso"][0]).decode()
+    fields = dict(parse_qsl(payload))
+    assert fields["nonce"] == request.session["discourse_checkout_sso_nonce"]
+    assert fields["return_sso_url"].endswith("/_discourse/checkout/return/")
+    expected = hmac.new(
+        SECRET.encode(), query["sso"][0].encode(), hashlib.sha256
+    ).hexdigest()
+    assert query["sig"] == [expected]
+
+
+class CheckoutSession(dict):
+    pass
+
+
+def make_checkout_callback(*, nonce="checkout-nonce", payload_fields=None):
+    fields = {"nonce": nonce, **(payload_fields or {})}
+    payload = base64.b64encode(urlencode(fields).encode()).decode()
+    signature = hmac.new(SECRET.encode(), payload.encode(), hashlib.sha256).hexdigest()
+    request = RequestFactory().get(
+        "/_discourse/checkout/return/", {"sso": payload, "sig": signature}
+    )
+    request.session = CheckoutSession(
+        discourse_checkout_sso_nonce=nonce,
+        discourse_checkout_sso_nonce_created=time.time(),
+        discourse_checkout_sso_event_id=10,
+        discourse_checkout_sso_organizer_id=1,
+        discourse_checkout_sso_cart_session_key="current_cart_event_10",
+        discourse_checkout_sso_cart_id="cart-id",
+        discourse_checkout_sso_next="/ansible-meetups/test/checkout/discourse_sso",
+        current_cart_event_10="cart-id",
+        carts={"cart-id": {}},
+    )
+    return request
+
+
+def test_checkout_callback_cancelled_sso_fails_closed(callback_harness):
+    request = make_checkout_callback(payload_fields={"failed": "true"})
+
+    assert views.checkout_return(request) == (
+        "redirect",
+        "/ansible-meetups/test/checkout/discourse_sso",
+    )
+    assert views.messages.error.called
+    assert "discourse_checkout_sso_nonce" not in request.session
+
+
+def test_checkout_callback_tampered_signature_is_rejected(
+    callback_harness, monkeypatch
+):
+    request = make_checkout_callback(
+        payload_fields={
+            "external_id": EXTERNAL_ID,
+            "email": EMAIL,
+            "username": USERNAME,
+            "name": "Attendee Example",
+        }
+    )
+    request.GET = request.GET.copy()
+    request.GET["sig"] = "0" * 64
+    admin_api = Mock()
+    monkeypatch.setattr(views.DiscourseApiClient, "get", admin_api)
+
+    assert views.checkout_return(request) == (
+        "redirect",
+        "/ansible-meetups/test/checkout/discourse_sso",
+    )
+    admin_api.assert_not_called()
+    assert views.messages.error.called
+    assert "discourse_checkout_sso_nonce" not in request.session
+
+
+def test_checkout_callback_replay_is_rejected(callback_harness, monkeypatch):
+    request = make_checkout_callback()
+    monkeypatch.setattr(
+        views.cache,
+        "add",
+        Mock(
+            side_effect=lambda key, *_args, **_kwargs: (
+                not key.startswith("discourse-sso-used:")
+            )
+        ),
+    )
+
+    assert views.checkout_return(request) == (
+        "redirect",
+        "/ansible-meetups/test/checkout/discourse_sso",
+    )
+    assert views.messages.error.called
+
+
+@pytest.mark.parametrize(
+    "nonce_age",
+    [-1, views.NONCE_MAX_AGE_SECONDS + 1],
+    ids=["future", "expired"],
+)
+def test_checkout_callback_invalid_nonce_is_rejected(
+    callback_harness, monkeypatch, nonce_age
+):
+    request = make_checkout_callback()
+    request.session["discourse_checkout_sso_nonce_created"] = time.time() - nonce_age
+    admin_api = Mock()
+    monkeypatch.setattr(views.DiscourseApiClient, "get", admin_api)
+
+    assert views.checkout_return(request) == (
+        "redirect",
+        "/ansible-meetups/test/checkout/discourse_sso",
+    )
+    admin_api.assert_not_called()
+
+
+def test_checkout_callback_links_forum_customer_and_restores_cart(
+    callback_harness, monkeypatch
+):
+    request = make_checkout_callback(
+        payload_fields={
+            "external_id": EXTERNAL_ID,
+            "email": EMAIL,
+            "username": USERNAME,
+            "name": "Attendee Example",
+            "groups": "",
+        }
+    )
+    organizer = SimpleNamespace(pk=1, slug="ansible-meetups")
+    organizer.customers = Mock()
+    customer = SimpleNamespace(
+        pk=20,
+        is_active=True,
+        email=EMAIL,
+        name_parts={},
+        is_verified=False,
+        set_unusable_password=Mock(),
+        save=Mock(),
+    )
+    matching_customer = SimpleNamespace(first=Mock(return_value=customer))
+    organizer.customers.filter.return_value = matching_customer
+    event = SimpleNamespace(
+        pk=10,
+        organizer_id=1,
+        settings=SimpleNamespace(get=Mock(return_value=True)),
+    )
+    organizer_manager = Mock()
+    organizer_manager.get.return_value = organizer
+    organizer_manager.select_for_update.return_value.get.return_value = organizer
+    monkeypatch.setattr(views.Organizer, "objects", organizer_manager)
+    monkeypatch.setattr(views.Event.objects, "get", Mock(return_value=event))
+    monkeypatch.setattr(
+        views.CartPosition.objects,
+        "filter",
+        Mock(return_value=SimpleNamespace(exists=Mock(return_value=True))),
+    )
+    monkeypatch.setattr(views.transaction, "atomic", nullcontext)
+    monkeypatch.setattr(views, "customer_login", Mock())
+    response = Mock(status_code=200)
+    response.json.return_value = {"id": int(EXTERNAL_ID), "username": USERNAME}
+    monkeypatch.setattr(views.DiscourseApiClient, "get", Mock(return_value=response))
+
+    result = views.checkout_return(request)
+
+    assert result == ("redirect", "/ansible-meetups/test/checkout/discourse_sso")
+    assert customer.name_parts == {"full_name": "Attendee Example"}
+    assert customer.is_verified is True
+    customer.set_unusable_password.assert_called_once()
+    customer.save.assert_called_once()
+    views.customer_login.assert_called_once_with(request, customer)
+    assert request.session["carts"]["cart-id"]["customer"] == customer.pk
+    assert request.session["carts"]["cart-id"]["customer_mode"] == "login"
+    assert request.session[backend.checkout_auth_session_key(1)] == "forum:123"
+
+
+def test_checkout_customer_does_not_link_existing_account_by_email():
+    organizer = SimpleNamespace(customers=Mock())
+    organizer.customers.filter.side_effect = [
+        SimpleNamespace(first=Mock(return_value=None)),
+        SimpleNamespace(exists=Mock(return_value=True)),
+    ]
+
+    with pytest.raises(ValueError, match="without the Forum ID"):
+        views._checkout_customer(organizer, EXTERNAL_ID, EMAIL, "Attendee Example")
+
+
+def test_checkout_customer_is_created_with_namespaced_forum_id(monkeypatch):
+    organizer = SimpleNamespace(customers=Mock())
+    organizer.customers.filter.side_effect = [
+        SimpleNamespace(first=Mock(return_value=None)),
+        SimpleNamespace(exists=Mock(return_value=False)),
+    ]
+    customer = SimpleNamespace(
+        set_unusable_password=Mock(),
+        save=Mock(),
+    )
+    create_customer = Mock(return_value=customer)
+    monkeypatch.setattr(views, "Customer", create_customer)
+
+    assert (
+        views._checkout_customer(organizer, EXTERNAL_ID, EMAIL, "Attendee Example")
+        is customer
+    )
+    assert create_customer.call_args.kwargs["external_identifier"] == "forum:123"
+    assert create_customer.call_args.kwargs["name_parts"] == {
+        "full_name": "Attendee Example"
+    }
+    customer.set_unusable_password.assert_called_once()
+    customer.save.assert_called_once()

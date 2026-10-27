@@ -18,6 +18,9 @@ ORGANIZERS_GROUP_RE = re.compile(r"^meetup-organisers-([a-z]+)$")
 ORGANISERS_GROUP_PREFIX = "meetup-organisers-"
 TEAM_NAME_PREFIX = "Ansible Meetup Organisers - "
 STAFF_TEAM_NAME = "Ansible Meetup Staff"
+BOOTSTRAP_ADMIN_USERNAMES = ("gundalow",)
+BOOTSTRAP_ORGANIZER_SLUG = "ansible-meetups"
+BOOTSTRAP_TEMPLATE_SLUG = "ansible-meetup-template-v6"
 CITY_TEAM_NAME_BY_SLUG = {
     "london": "Ansible Meetup Organisers - London",
     "barcelona": "Ansible Meetup Organisers - Barcelona",
@@ -26,6 +29,38 @@ RTBF_EMAIL_SUFFIX = "@anonymized.invalid"
 NONCE_MAX_AGE_SECONDS = 600
 MAX_SSO_PAYLOAD_LENGTH = 16384
 DISCOURSE_USERNAME_RE = re.compile(r"^[a-zA-Z0-9_.-]{1,60}$")
+CHECKOUT_SSO_SETTING = "pretix_discourse_auth_require_checkout_sso"
+CUSTOMER_EXTERNAL_ID_PREFIX = "forum:"
+
+
+def forum_customer_identifier(external_id):
+    """Namespace Forum IDs in Pretix to avoid collisions with other identity providers."""
+    return f"{CUSTOMER_EXTERNAL_ID_PREFIX}{external_id}"
+
+
+def checkout_sso_required(event):
+    """Return whether Forum sign-in is required for public checkout at this event."""
+    return event.settings.get(CHECKOUT_SSO_SETTING, as_type=bool, default=False)
+
+
+def checkout_auth_session_key(organizer_id):
+    """Return the private session key recording a completed Forum customer login."""
+    return f"discourse_checkout_customer:{organizer_id}"
+
+
+def has_forum_checkout_auth(request, event, customer=None):
+    """Check the session marker and current Pretix customer for a Forum-authenticated session."""
+    customer = customer or getattr(request, "customer", None)
+    if not customer or not getattr(customer, "is_active", False):
+        return False
+    if getattr(customer, "organizer_id", None) != event.organizer_id:
+        return False
+    external_id = getattr(customer, "external_identifier", None)
+    return bool(
+        external_id
+        and request.session.get(checkout_auth_session_key(event.organizer_id))
+        == external_id
+    )
 
 
 @dataclass(frozen=True, slots=True)

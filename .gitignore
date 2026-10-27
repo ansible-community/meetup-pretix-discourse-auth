@@ -23,6 +23,10 @@ var/
 *.egg-info/
 .installed.cfg
 *.egg
+.venv/
+.uv-cache/
+uv-cache/
+tmp/
 .ropeproject/
 
 # PyInstaller

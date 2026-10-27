@@ -19,6 +19,28 @@ operational guidance have one source of truth.
 Source code and issue tracking are available in the
 `GitHub repository <https://github.com/ansible-community/meetup-pretix-discourse-auth>`_.
 
+Development and testing
+-----------------------
+
+The test environment uses the Python version in ``.python-version`` and the
+locked dependencies in ``uv.lock``. Set it up and run the CI coverage suite with
+``uv``:
+
+.. code-block:: console
+
+   uv sync --locked --group dev
+   uv run pytest --cov=pretix_discourse_auth.backend --cov=pretix_discourse_auth.views --cov-report=term-missing --cov-fail-under=60 tests
+
+Run the lint and formatting checks with:
+
+.. code-block:: console
+
+   uv run ruff check pretix_discourse_auth tests
+   uv run ruff format --check pretix_discourse_auth tests
+   uv run isort --check-only pretix_discourse_auth tests
+   uv run flake8 pretix_discourse_auth tests
+   uv run black --check pretix_discourse_auth tests
+
 License
 -------
 
