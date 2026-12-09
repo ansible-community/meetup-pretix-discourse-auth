@@ -30,12 +30,20 @@ class DiscourseCheckoutStep(BaseCheckoutFlowStep):
 
     def is_completed(self, request, warn=False):
         self.request = request
-        if not has_forum_checkout_auth(request, self.event):
+        customer = request.customer
+        if not has_forum_checkout_auth(request, self.event, customer=customer):
             return False
         from pretix.presale.views.cart import cart_session
 
         cart = cart_session(request, create=False)
-        return bool(cart and cart.get("customer") == request.customer.pk)
+        if not cart or cart.get("customer") not in (None, customer.pk):
+            return False
+
+        cart["customer_mode"] = "login"
+        cart["customer"] = customer.pk
+        cart["customer_cart_tied_to_login"] = True
+        request.session.modified = True
+        return True
 
     def get(self, request):
         self.request = request

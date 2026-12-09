@@ -8,6 +8,8 @@ import re
 import requests
 import secrets
 import time
+import unicodedata
+from copy import deepcopy
 from django.contrib import messages
 from django.core.cache import cache
 from django.core.exceptions import ValidationError
@@ -17,10 +19,13 @@ from django.http import HttpResponse
 from django.shortcuts import redirect
 from django.urls import reverse
 from django.utils.translation import gettext_lazy as _
-from rest_framework import status, viewsets
-from rest_framework.permissions import BasePermission
-from rest_framework.response import Response
+from django_scopes import scope
 from pretix.api.models import OAuthAccessToken
+from pretix.base.models import CartPosition, Customer, Event, Team, User
+from pretix.base.models.auth import EmailAddressTakenError
+from pretix.base.models.organizer import Organizer, TeamAPIToken
+from pretix.control.views.auth import process_login
+from pretix.helpers.http import get_client_ip
 from pretix.helpers.security import (
     Session2FASetupRequired,
     SessionInvalid,
@@ -28,20 +33,17 @@ from pretix.helpers.security import (
     SessionReauthRequired,
     assert_session_valid,
 )
-from pretix.base.models import CartPosition, Customer, Event, Team, User
-from pretix.base.models.auth import EmailAddressTakenError
-from pretix.base.models.organizer import Organizer, TeamAPIToken
-from pretix.control.views.auth import process_login
-from pretix.helpers.http import get_client_ip
 from pretix.multidomain.urlreverse import eventreverse
 from pretix.presale.utils import customer_login
+from rest_framework import status, viewsets
+from rest_framework.permissions import BasePermission
+from rest_framework.response import Response
 from urllib.parse import parse_qsl, urlencode
 
 from .backend import (
     BOOTSTRAP_ADMIN_USERNAMES,
     BOOTSTRAP_ORGANIZER_SLUG,
     BOOTSTRAP_TEMPLATE_SLUG,
-    CITY_TEAM_NAME_BY_SLUG,
     DISCOURSE_USERNAME_RE,
     MAX_SSO_PAYLOAD_LENGTH,
     NONCE_MAX_AGE_SECONDS,
@@ -51,6 +53,7 @@ from .backend import (
     SETTINGS,
     STAFF_TEAM_NAME,
     TEAM_NAME_PREFIX,
+    checkout_auth_session_binding_key,
     checkout_auth_session_key,
     checkout_sso_required,
     forum_customer_identifier,
@@ -180,7 +183,9 @@ def _forum_user_for_bootstrap(username):
         or not isinstance(account.get("username"), str)
         or account["username"].lower() != username
         or not isinstance(account.get("email"), str)
-        or (account.get("name") is not None and not isinstance(account.get("name"), str))
+        or (
+            account.get("name") is not None and not isinstance(account.get("name"), str)
+        )
         or account.get("silenced_till")
         or account.get("suspended_till")
         or account["email"].lower().endswith(RTBF_EMAIL_SUFFIX)
@@ -246,9 +251,10 @@ class BootstrapUserPermission(BasePermission):
         ):
             return False
         if isinstance(token, OAuthAccessToken):
-            if not token.allow_scopes(["write"]) or not token.organizers.filter(
-                pk=organizer.pk
-            ).exists():
+            if (
+                not token.allow_scopes(["write"])
+                or not token.organizers.filter(pk=organizer.pk).exists()
+            ):
                 return False
         return (
             request.user.is_staff
@@ -313,21 +319,37 @@ class BootstrapUsersViewSet(viewsets.ViewSet):
 
 
 def _team_names_for_city_slugs(organizer, city_slugs):
-    expected = {slug: CITY_TEAM_NAME_BY_SLUG.get(slug) for slug in city_slugs}
-    if any(name is None for name in expected.values()):
-        return None
-    names = list(expected.values())
-    matches = list(
-        Team.objects.filter(organizer=organizer, name__in=names).values_list(
-            "name", flat=True
+    """Resolve Forum city slugs to unique, provisioned Pretix teams."""
+    expected = set(city_slugs)
+    matches_by_slug = {}
+    with scope(organizer=organizer):
+        team_names = list(
+            Team.objects.filter(
+                organizer=organizer, name__startswith=TEAM_NAME_PREFIX
+            ).values_list("name", flat=True)
         )
-    )
-    return (
-        expected if len(matches) == len(names) and set(matches) == set(names) else None
-    )
+    for team_name in team_names:
+        city_name = team_name.removeprefix(TEAM_NAME_PREFIX)
+        candidate_names = [city_name]
+        if city_name.startswith("Ansible "):
+            candidate_names.append(city_name.removeprefix("Ansible "))
+        for candidate_name in candidate_names:
+            normalized = unicodedata.normalize("NFKD", candidate_name)
+            slug = "".join(
+                character.lower()
+                for character in normalized
+                if character.isascii() and character.isalpha()
+            )
+            if slug in expected:
+                matches_by_slug.setdefault(slug, []).append(team_name)
+                break
+
+    if any(len(matches_by_slug.get(slug, ())) != 1 for slug in expected):
+        return None
+    return {slug: matches_by_slug[slug][0] for slug in sorted(expected)}
 
 
-def _existing_user_privilege_flags(external_id, email):
+def _existing_user_privilege_flags(external_id, email, organizer=None):
     user = User.objects.filter(
         auth_backend="discourse", auth_backend_identifier=external_id
     ).first()
@@ -339,13 +361,19 @@ def _existing_user_privilege_flags(external_id, email):
         ).first()
     if user is None:
         return False, False, False
-    staff_teams = user.teams.filter(name=STAFF_TEAM_NAME)
-    if staff_teams.count() > 1:
+    if organizer is None:
+        organizer = _resolve_organizer()
+    if organizer is None:
         return None, None, None
-    organizer_team_member = user.teams.filter(
-        name__startswith=TEAM_NAME_PREFIX
-    ).exists()
-    return user.is_staff, staff_teams.exists(), organizer_team_member
+    with scope(organizer=organizer):
+        staff_teams = user.teams.filter(name=STAFF_TEAM_NAME)
+        if staff_teams.count() > 1:
+            return None, None, None
+        staff_team_member = staff_teams.exists()
+        organizer_team_member = user.teams.filter(
+            name__startswith=TEAM_NAME_PREFIX
+        ).exists()
+    return user.is_staff, staff_team_member, organizer_team_member
 
 
 def _parse_sso(sso):
@@ -358,7 +386,11 @@ def _parse_sso(sso):
     return dict(pairs)
 
 
-def _checkout_redirect(request, location, message=None):
+def _checkout_redirect(request, location, message=None, *, failed_attempt=False):
+    if failed_attempt:
+        rate_limit_response = _rate_limit_response(request, weight=1)
+        if rate_limit_response is not None:
+            return rate_limit_response
     if message:
         messages.error(request, message)
     return redirect(location or reverse(_LOGIN_URL))
@@ -396,36 +428,41 @@ def checkout_start(request):
 
     try:
         organizer = Organizer.objects.get(slug=organizer_slug)
-        event = Event.objects.get(organizer=organizer, slug=event_slug)
+        with scope(organizer=organizer):
+            event = Event.objects.get(organizer=organizer, slug=event_slug)
+            if not _is_checkout_step_url(event, next_url, cart_namespace):
+                return HttpResponse("Invalid checkout sign-in request.", status=400)
+            if not checkout_sso_required(event):
+                return HttpResponse(
+                    "Forum sign-in is not enabled for this event.", status=400
+                )
+
+            cart_session_key = f"current_cart_event_{event.pk}"
+            if cart_namespace:
+                cart_session_key += f"_{cart_namespace}"
+            cart_id = request.session.get(cart_session_key)
+            carts = request.session.get("carts", {})
+            if not isinstance(carts, dict) or not cart_id or cart_id not in carts:
+                return _checkout_redirect(
+                    request,
+                    next_url,
+                    _(
+                        "Your cart could not be found. Please select your tickets again."
+                    ),
+                )
+            if not CartPosition.objects.filter(event=event, cart_id=cart_id).exists():
+                return _checkout_redirect(
+                    request,
+                    next_url,
+                    _("Your cart is empty. Please select your tickets first."),
+                )
     except (Organizer.DoesNotExist, Event.DoesNotExist):
         return HttpResponse("Event not found.", status=404)
-    if not _is_checkout_step_url(event, next_url, cart_namespace):
-        return HttpResponse("Invalid checkout sign-in request.", status=400)
-    if not checkout_sso_required(event):
-        return HttpResponse("Forum sign-in is not enabled for this event.", status=400)
     if SETTINGS.errors:
         return _checkout_redirect(
             request,
             next_url,
             _("Forum sign-in is temporarily unavailable. Please try again later."),
-        )
-
-    cart_session_key = f"current_cart_event_{event.pk}"
-    if cart_namespace:
-        cart_session_key += f"_{cart_namespace}"
-    cart_id = request.session.get(cart_session_key)
-    carts = request.session.get("carts", {})
-    if not isinstance(carts, dict) or not cart_id or cart_id not in carts:
-        return _checkout_redirect(
-            request,
-            next_url,
-            _("Your cart could not be found. Please select your tickets again."),
-        )
-    if not CartPosition.objects.filter(event=event, cart_id=cart_id).exists():
-        return _checkout_redirect(
-            request,
-            next_url,
-            _("Your cart is empty. Please select your tickets first."),
         )
 
     nonce = secrets.token_urlsafe(32)
@@ -510,6 +547,13 @@ def checkout_return(request):
 
     state = _checkout_state(request)
     next_url = state.get("discourse_checkout_sso_next")
+    if not isinstance(next_url, str) or not next_url:
+        return HttpResponse(
+            _(
+                "This checkout sign-in expired. Return to the event shop, select your tickets, and try again."
+            ),
+            status=400,
+        )
     if SETTINGS.errors:
         return _checkout_redirect(
             request, next_url, _("Forum sign-in is not configured correctly.")
@@ -532,7 +576,10 @@ def checkout_return(request):
     ).hexdigest()
     if not hmac.compare_digest(signature, expected_signature):
         return _checkout_redirect(
-            request, next_url, _("Forum sign-in could not be verified.")
+            request,
+            next_url,
+            _("Forum sign-in could not be verified."),
+            failed_attempt=True,
         )
 
     try:
@@ -561,6 +608,7 @@ def checkout_return(request):
             request,
             next_url,
             _("This Forum sign-in attempt has expired. Please try again."),
+            failed_attempt=True,
         )
     nonce_age = time.time() - nonce_created
     if nonce_age < 0 or nonce_age > NONCE_MAX_AGE_SECONDS:
@@ -568,6 +616,7 @@ def checkout_return(request):
             request,
             next_url,
             _("This Forum sign-in attempt has expired. Please try again."),
+            failed_attempt=True,
         )
 
     nonce_key = (
@@ -584,7 +633,10 @@ def checkout_return(request):
         )
     if not nonce_claimed:
         return _checkout_redirect(
-            request, next_url, _("This Forum sign-in attempt has already been used.")
+            request,
+            next_url,
+            _("This Forum sign-in attempt has already been used."),
+            failed_attempt=True,
         )
 
     external_id = parsed_sso.get("external_id", "")
@@ -641,7 +693,24 @@ def checkout_return(request):
                 )
             is_organizer = True
 
-    privilege_flags = _existing_user_privilege_flags(external_id, email)
+    organizer_id = state.get("discourse_checkout_sso_organizer_id")
+    if not isinstance(organizer_id, int):
+        return _checkout_redirect(
+            request,
+            next_url,
+            _("This Forum sign-in attempt is invalid. Please try again."),
+        )
+    try:
+        organizer = Organizer.objects.get(pk=organizer_id)
+    except Organizer.DoesNotExist:
+        return _checkout_redirect(
+            request,
+            next_url,
+            _("The event for this sign-in attempt could not be found."),
+        )
+    privilege_flags = _existing_user_privilege_flags(
+        external_id, email, organizer=organizer
+    )
     if None in privilege_flags:
         return _checkout_redirect(
             request, next_url, _("Could not verify Pretix account access.")
@@ -690,12 +759,11 @@ def checkout_return(request):
             request, next_url, _("This Forum account cannot register for tickets.")
         )
 
-    organizer_id = state.get("discourse_checkout_sso_organizer_id")
     event_id = state.get("discourse_checkout_sso_event_id")
     cart_session_key = state.get("discourse_checkout_sso_cart_session_key")
     cart_id = state.get("discourse_checkout_sso_cart_id")
     if (
-        not all(isinstance(value, int) for value in (organizer_id, event_id))
+        not isinstance(event_id, int)
         or not isinstance(cart_session_key, str)
         or not isinstance(cart_id, str)
     ):
@@ -704,36 +772,46 @@ def checkout_return(request):
             next_url,
             _("This Forum sign-in attempt is invalid. Please try again."),
         )
-    try:
-        organizer = Organizer.objects.get(pk=organizer_id)
-        event = Event.objects.get(pk=event_id, organizer=organizer)
-    except (Organizer.DoesNotExist, Event.DoesNotExist):
-        return _checkout_redirect(
-            request,
-            next_url,
-            _("The event for this sign-in attempt could not be found."),
-        )
-    if not checkout_sso_required(event):
-        return _checkout_redirect(
-            request, next_url, _("Forum sign-in is no longer enabled for this event.")
-        )
-
     carts = request.session.get("carts", {})
     cart = carts.get(cart_id) if isinstance(carts, dict) else None
     if (
         not isinstance(cart, dict)
         or cart_session_key not in request.session
         or request.session.get(cart_session_key) != cart_id
-        or not CartPosition.objects.filter(event=event, cart_id=cart_id).exists()
     ):
         return _checkout_redirect(
             request,
             next_url,
             _("Your cart could not be restored. Please select your tickets again."),
         )
+    cart_snapshot = deepcopy(cart)
 
     try:
-        with transaction.atomic():
+        with scope(organizer=organizer):
+            event = Event.objects.get(pk=event_id, organizer=organizer)
+            if not checkout_sso_required(event):
+                return _checkout_redirect(
+                    request,
+                    next_url,
+                    _("Forum sign-in is no longer enabled for this event."),
+                )
+            if not CartPosition.objects.filter(event=event, cart_id=cart_id).exists():
+                return _checkout_redirect(
+                    request,
+                    next_url,
+                    _(
+                        "Your cart could not be restored. Please select your tickets again."
+                    ),
+                )
+    except Event.DoesNotExist:
+        return _checkout_redirect(
+            request,
+            next_url,
+            _("The event for this sign-in attempt could not be found."),
+        )
+
+    try:
+        with scope(organizer=organizer), transaction.atomic():
             organizer = Organizer.objects.select_for_update().get(pk=organizer.pk)
             customer = _checkout_customer(organizer, external_id, email, name)
     except ValueError as exc:
@@ -742,13 +820,26 @@ def checkout_return(request):
 
     request.organizer = organizer
     request.event = event
-    customer_login(request, customer)
+    with scope(organizer=organizer):
+        customer_login(request, customer)
+    if request.session.session_key is None:
+        request.session.cycle_key()
+    if request.session.get(cart_session_key) != cart_id:
+        carts = request.session.get("carts", {})
+        if not isinstance(carts, dict):
+            carts = {}
+        carts[cart_id] = cart_snapshot
+        request.session["carts"] = carts
+        request.session[cart_session_key] = cart_id
     cart = request.session["carts"][cart_id]
     cart["customer_mode"] = "login"
     cart["customer"] = customer.pk
     cart["customer_cart_tied_to_login"] = True
     request.session[checkout_auth_session_key(organizer.pk)] = (
         forum_customer_identifier(external_id)
+    )
+    request.session[checkout_auth_session_binding_key(organizer.pk)] = (
+        request.session.session_key
     )
     request.session.modified = True
     return redirect(next_url)
@@ -914,8 +1005,27 @@ def return_view(request):
                 )
             city_slugs.add(match.group(1))
     is_organizer = bool(city_slugs)
+    organizer = None
+    if is_organizer and SETTINGS.organizer_error:
+        return _reject(
+            request,
+            _(
+                "Could not verify organiser access with Pretix. Please contact an administrator."
+            ),
+            log_message=SETTINGS.organizer_error,
+        )
+    if is_organizer:
+        organizer = _resolve_organizer()
+    if is_organizer and organizer is None:
+        return _reject(
+            request,
+            _(
+                "Could not verify organiser access with Pretix. Please contact an administrator."
+            ),
+            log_message=SETTINGS.organizer_error,
+        )
     pretix_staff, staff_team_member, organizer_team_member = (
-        _existing_user_privilege_flags(external_id, email)
+        _existing_user_privilege_flags(external_id, email, organizer=organizer)
     )
     if staff_team_member is None:
         return _reject(
@@ -923,6 +1033,16 @@ def return_view(request):
             _("Could not verify Pretix staff access. Please contact an administrator."),
             log_message="User belongs to multiple Pretix staff teams",
         )
+    if organizer_team_member and organizer is None:
+        organizer = _resolve_organizer()
+        if organizer is None:
+            return _reject(
+                request,
+                _(
+                    "Could not verify organiser access with Pretix. Please contact an administrator."
+                ),
+                log_message=SETTINGS.organizer_error,
+            )
     privileged = (
         is_organizer or organizer_team_member or staff_team_member or pretix_staff
     )
@@ -990,7 +1110,6 @@ def return_view(request):
             log_message=f"R11: Suspended user attempted SSO external_id={external_id}",
         )
 
-    organizer = None
     expected_team_names = []
     if is_organizer or organizer_team_member:
         if SETTINGS.organizer_error:
@@ -1001,7 +1120,8 @@ def return_view(request):
                 ),
                 log_message=SETTINGS.organizer_error,
             )
-        organizer = _resolve_organizer()
+        if organizer is None:
+            organizer = _resolve_organizer()
         if organizer is None:
             return _reject(
                 request,
@@ -1038,7 +1158,7 @@ def return_view(request):
         )
 
     if organizer is not None:
-        with transaction.atomic():
+        with scope(organizer=organizer), transaction.atomic():
             teams_to_join = Team.objects.filter(
                 organizer=organizer, name__in=expected_team_names
             )
@@ -1055,10 +1175,15 @@ def return_view(request):
     # This closes the window where an admin adds the user to the staff team during
     # the API and provisioning work above.
     user.refresh_from_db(fields=["is_staff"])
-    staff_team_memberships = user.teams.filter(name=STAFF_TEAM_NAME).count()
-    organizer_team_membership = user.teams.filter(
-        name__startswith=TEAM_NAME_PREFIX
-    ).exists()
+    if organizer is not None:
+        with scope(organizer=organizer):
+            staff_team_memberships = user.teams.filter(name=STAFF_TEAM_NAME).count()
+            organizer_team_membership = user.teams.filter(
+                name__startswith=TEAM_NAME_PREFIX
+            ).exists()
+    else:
+        staff_team_memberships = 0
+        organizer_team_membership = False
     if staff_team_memberships > 1:
         return _reject(
             request,

@@ -7,7 +7,7 @@ standalone Python package and is installed on the Pretix host:
 
 .. code-block:: console
 
-   pip install pretix-discourse-auth
+   uv pip install pretix-discourse-auth
 
 For the current access policy, configuration, workflows, and deployment
 requirements, see the `canonical technical specification`_. The specification
@@ -22,24 +22,10 @@ Source code and issue tracking are available in the
 Development and testing
 -----------------------
 
-The test environment uses the Python version in ``.python-version`` and the
-locked dependencies in ``uv.lock``. Set it up and run the CI coverage suite with
-``uv``:
+Local Pretix development, plugin testing and packaging, and Meetup provisioning
+instructions are maintained in the `Community Team contributing guides`_.
 
-.. code-block:: console
-
-   uv sync --locked --group dev
-   uv run pytest --cov=pretix_discourse_auth.backend --cov=pretix_discourse_auth.views --cov-report=term-missing --cov-fail-under=60 tests
-
-Run the lint and formatting checks with:
-
-.. code-block:: console
-
-   uv run ruff check pretix_discourse_auth tests
-   uv run ruff format --check pretix_discourse_auth tests
-   uv run isort --check-only pretix_discourse_auth tests
-   uv run flake8 pretix_discourse_auth tests
-   uv run black --check pretix_discourse_auth tests
+.. _Community Team contributing guides: https://docs.ansible.com/projects/meetup/en/latest/community-team/contributing/index.html
 
 License
 -------

@@ -21,10 +21,6 @@ STAFF_TEAM_NAME = "Ansible Meetup Staff"
 BOOTSTRAP_ADMIN_USERNAMES = ("gundalow",)
 BOOTSTRAP_ORGANIZER_SLUG = "ansible-meetups"
 BOOTSTRAP_TEMPLATE_SLUG = "ansible-meetup-template-v6"
-CITY_TEAM_NAME_BY_SLUG = {
-    "london": "Ansible Meetup Organisers - London",
-    "barcelona": "Ansible Meetup Organisers - Barcelona",
-}
 RTBF_EMAIL_SUFFIX = "@anonymized.invalid"
 NONCE_MAX_AGE_SECONDS = 600
 MAX_SSO_PAYLOAD_LENGTH = 16384
@@ -48,6 +44,11 @@ def checkout_auth_session_key(organizer_id):
     return f"discourse_checkout_customer:{organizer_id}"
 
 
+def checkout_auth_session_binding_key(organizer_id):
+    """Return the session key binding Forum auth to this Pretix customer login."""
+    return f"discourse_checkout_session_binding:{organizer_id}"
+
+
 def has_forum_checkout_auth(request, event, customer=None):
     """Check the session marker and current Pretix customer for a Forum-authenticated session."""
     customer = customer or getattr(request, "customer", None)
@@ -56,10 +57,14 @@ def has_forum_checkout_auth(request, event, customer=None):
     if getattr(customer, "organizer_id", None) != event.organizer_id:
         return False
     external_id = getattr(customer, "external_identifier", None)
+    session_key = getattr(request.session, "session_key", None)
     return bool(
         external_id
+        and session_key
         and request.session.get(checkout_auth_session_key(event.organizer_id))
         == external_id
+        and request.session.get(checkout_auth_session_binding_key(event.organizer_id))
+        == session_key
     )
 
 

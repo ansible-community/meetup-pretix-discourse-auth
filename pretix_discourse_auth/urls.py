@@ -1,5 +1,4 @@
 from django.urls import path
-
 from pretix.api.urls import orga_router as api_orga_router
 
 from . import views

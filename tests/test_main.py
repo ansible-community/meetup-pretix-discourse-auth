@@ -7,12 +7,12 @@ import pytest
 import time
 from contextlib import nullcontext
 from django.test import RequestFactory
+from django_scopes import get_scope
 from types import SimpleNamespace
 from unittest.mock import Mock
 from urllib.parse import parse_qs, parse_qsl, urlencode, urlparse
 
 from pretix_discourse_auth import backend, views
-from pretix_discourse_auth.backend import CITY_TEAM_NAME_BY_SLUG
 
 SECRET = "test-sso-secret-that-is-long-enough-to-sign-callbacks"
 EXTERNAL_ID = "123"
@@ -62,7 +62,7 @@ def callback_harness(monkeypatch):
     monkeypatch.setattr(
         views,
         "_team_names_for_city_slugs",
-        Mock(return_value={"london": CITY_TEAM_NAME_BY_SLUG["london"]}),
+        Mock(return_value={"london": "Ansible Meetup Organisers - London"}),
     )
     return settings
 
@@ -248,6 +248,45 @@ def test_missing_claimed_city_team_rejects_before_user_creation(
 
     assert views.return_view(request) == ("redirect", "/login/")
     get_user.assert_not_called()
+
+
+def test_team_names_for_city_slugs_resolves_normalized_team_names(monkeypatch):
+    organizer = object()
+    teams = Mock()
+    teams.values_list.return_value = [
+        "Ansible Meetup Organisers - London",
+        "Ansible Meetup Organisers - New York",
+        "Ansible Meetup Organisers - São Paulo",
+        "Ansible Meetup Organisers - Ansible Benelux",
+    ]
+    team_filter = Mock(return_value=teams)
+    monkeypatch.setattr(views.Team, "objects", SimpleNamespace(filter=team_filter))
+
+    assert views._team_names_for_city_slugs(
+        organizer, {"london", "newyork", "saopaulo", "benelux"}
+    ) == {
+        "london": "Ansible Meetup Organisers - London",
+        "newyork": "Ansible Meetup Organisers - New York",
+        "saopaulo": "Ansible Meetup Organisers - São Paulo",
+        "benelux": "Ansible Meetup Organisers - Ansible Benelux",
+    }
+    team_filter.assert_called_once_with(
+        organizer=organizer, name__startswith=views.TEAM_NAME_PREFIX
+    )
+
+
+def test_team_names_for_city_slugs_rejects_missing_and_ambiguous_matches(monkeypatch):
+    teams = Mock()
+    teams.values_list.return_value = [
+        "Ansible Meetup Organisers - Sao Paulo",
+        "Ansible Meetup Organisers - São Paulo",
+    ]
+    monkeypatch.setattr(
+        views.Team, "objects", SimpleNamespace(filter=Mock(return_value=teams))
+    )
+
+    assert views._team_names_for_city_slugs(object(), {"london"}) is None
+    assert views._team_names_for_city_slugs(object(), {"saopaulo"}) is None
 
 
 def test_parser_rejects_duplicate_signed_parameters():
@@ -561,6 +600,9 @@ def test_every_existing_privileged_user_requires_discord_2fa(
 
 
 def test_forum_checkout_session_is_bound_to_active_customer_and_organizer():
+    class Session(dict):
+        session_key = "session-1"
+
     event = SimpleNamespace(organizer_id=7)
     customer = SimpleNamespace(
         is_active=True,
@@ -569,14 +611,20 @@ def test_forum_checkout_session_is_bound_to_active_customer_and_organizer():
     )
     request = SimpleNamespace(
         customer=customer,
-        session={
-            backend.checkout_auth_session_key(7): backend.forum_customer_identifier(
-                EXTERNAL_ID
-            )
-        },
+        session=Session(
+            {
+                backend.checkout_auth_session_key(7): backend.forum_customer_identifier(
+                    EXTERNAL_ID
+                ),
+                backend.checkout_auth_session_binding_key(7): "session-1",
+            }
+        ),
     )
 
     assert backend.has_forum_checkout_auth(request, event)
+    request.session.session_key = "session-after-logout"
+    assert not backend.has_forum_checkout_auth(request, event)
+    request.session.session_key = "session-1"
 
     request.session[backend.checkout_auth_session_key(7)] = "another-user"
     assert not backend.has_forum_checkout_auth(request, event)
@@ -663,7 +711,13 @@ def test_checkout_start_preserves_cart_and_creates_signed_forum_request(
         settings=SimpleNamespace(get=Mock(return_value=True)),
     )
     monkeypatch.setattr(views.Organizer.objects, "get", Mock(return_value=organizer))
-    monkeypatch.setattr(views.Event.objects, "get", Mock(return_value=event))
+
+    def get_event(**kwargs):
+        assert get_scope().get("organizer") is organizer
+        assert kwargs == {"organizer": organizer, "slug": "test"}
+        return event
+
+    monkeypatch.setattr(views.Event.objects, "get", Mock(side_effect=get_event))
     monkeypatch.setattr(
         views,
         "reverse",
@@ -674,15 +728,22 @@ def test_checkout_start_preserves_cart_and_creates_signed_forum_request(
         "eventreverse",
         Mock(return_value=next_url),
     )
+
+    def filter_cart(**kwargs):
+        assert get_scope().get("organizer") is organizer
+        assert kwargs == {"event": event, "cart_id": "cart-id"}
+        return SimpleNamespace(exists=Mock(return_value=True))
+
     monkeypatch.setattr(
         views.CartPosition.objects,
         "filter",
-        Mock(return_value=SimpleNamespace(exists=Mock(return_value=True))),
+        Mock(side_effect=filter_cart),
     )
 
     result = views.checkout_start(request)
 
     assert result[0] == "redirect"
+    assert get_scope() == {}
     assert result[1].startswith("https://forum.example.org/session/sso_provider?")
     assert request.session["discourse_checkout_sso_event_id"] == event.pk
     assert request.session["discourse_checkout_sso_organizer_id"] == organizer.pk
@@ -700,7 +761,10 @@ def test_checkout_start_preserves_cart_and_creates_signed_forum_request(
 
 
 class CheckoutSession(dict):
-    pass
+    session_key = "before-login"
+
+    def cycle_key(self):
+        self.session_key = "session-key"
 
 
 def make_checkout_callback(*, nonce="checkout-nonce", payload_fields=None):
@@ -823,7 +887,13 @@ def test_checkout_callback_links_forum_customer_and_restores_cart(
         save=Mock(),
     )
     matching_customer = SimpleNamespace(first=Mock(return_value=customer))
-    organizer.customers.filter.return_value = matching_customer
+
+    def find_customer(**kwargs):
+        assert get_scope().get("organizer") is organizer
+        assert kwargs == {"external_identifier": "forum:123"}
+        return matching_customer
+
+    organizer.customers.filter.side_effect = find_customer
     event = SimpleNamespace(
         pk=10,
         organizer_id=1,
@@ -833,14 +903,35 @@ def test_checkout_callback_links_forum_customer_and_restores_cart(
     organizer_manager.get.return_value = organizer
     organizer_manager.select_for_update.return_value.get.return_value = organizer
     monkeypatch.setattr(views.Organizer, "objects", organizer_manager)
-    monkeypatch.setattr(views.Event.objects, "get", Mock(return_value=event))
+
+    def get_event(**kwargs):
+        assert get_scope().get("organizer") is organizer
+        assert kwargs == {"pk": 10, "organizer": organizer}
+        return event
+
+    monkeypatch.setattr(views.Event.objects, "get", Mock(side_effect=get_event))
+
+    def filter_cart(**kwargs):
+        assert get_scope().get("organizer") is organizer
+        assert kwargs == {"event": event, "cart_id": "cart-id"}
+        return SimpleNamespace(exists=Mock(return_value=True))
+
     monkeypatch.setattr(
         views.CartPosition.objects,
         "filter",
-        Mock(return_value=SimpleNamespace(exists=Mock(return_value=True))),
+        Mock(side_effect=filter_cart),
     )
     monkeypatch.setattr(views.transaction, "atomic", nullcontext)
-    monkeypatch.setattr(views, "customer_login", Mock())
+
+    def customer_login_side_effect(request, _customer):
+        request.session.clear()
+        request.session.session_key = None
+
+    monkeypatch.setattr(
+        views,
+        "customer_login",
+        Mock(side_effect=customer_login_side_effect),
+    )
     response = Mock(status_code=200)
     response.json.return_value = {"id": int(EXTERNAL_ID), "username": USERNAME}
     monkeypatch.setattr(views.DiscourseApiClient, "get", Mock(return_value=response))
@@ -848,6 +939,7 @@ def test_checkout_callback_links_forum_customer_and_restores_cart(
     result = views.checkout_return(request)
 
     assert result == ("redirect", "/ansible-meetups/test/checkout/discourse_sso")
+    assert get_scope() == {}
     assert customer.name_parts == {"full_name": "Attendee Example"}
     assert customer.is_verified is True
     customer.set_unusable_password.assert_called_once()
@@ -855,7 +947,11 @@ def test_checkout_callback_links_forum_customer_and_restores_cart(
     views.customer_login.assert_called_once_with(request, customer)
     assert request.session["carts"]["cart-id"]["customer"] == customer.pk
     assert request.session["carts"]["cart-id"]["customer_mode"] == "login"
+    assert request.session["current_cart_event_10"] == "cart-id"
     assert request.session[backend.checkout_auth_session_key(1)] == "forum:123"
+    assert (
+        request.session[backend.checkout_auth_session_binding_key(1)] == "session-key"
+    )
 
 
 def test_checkout_customer_does_not_link_existing_account_by_email():
