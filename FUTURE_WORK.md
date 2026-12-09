@@ -1,16 +1,17 @@
 # Future Work
 
+## Completed
+
+- [x] Detect RTBF accounts using Discourse's exact `@anonymized.invalid` email suffix; callback tests cover this check.
+- [x] Declare `requests` as a runtime dependency in `pyproject.toml`.
+- [x] Resolve the misindented `# 8. Team Sync` comment; that comment is no longer present.
+
 ## Security Hardening
 
 The plugin validates HTTPS, expires and atomically consumes nonces after ten minutes, requires a working Discourse Admin API key, uses DiscourseConnect's signed 2FA assertion for organiser claims, and wraps team membership updates in a transaction. Pretix alone controls staff access. Organiser groups must match `^meetup-organisers-([a-z]+)$`, and every claimed group must resolve to one provisioned Pretix team.
 
 ### Active session invalidation
 When the enrichment API detects a user is silenced/suspended, invalidate their existing pretix sessions (via Django's session framework) rather than only blocking new logins.
-
-## Robustness
-
-### RTBF detection
-The callback checks the exact `@anonymized.invalid` email suffix used by Discourse anonymization. Username and display-name heuristics are intentionally not used because they can match legitimate users.
 
 ## Features
 
@@ -44,9 +45,3 @@ Set up a test Discourse instance (or mock the SSO protocol end-to-end) to verify
 
 ### Move config to per-organizer settings
 Module-level config means all organizers share one Discourse instance. For multi-tenant pretix deployments, config should be per-organizer or per-event, stored in pretix's settings framework rather than `pretix.cfg`.
-
-### Declare `requests` dependency
-Add `requests` to `pyproject.toml` dependencies. It's imported but not declared; the plugin relies on pretix bundling it implicitly.
-
-### Fix comment indentation
-Line 134's `# 8. Team Sync` comment is at column 0 inside a function body. Cosmetic, but signals carelessness to reviewers.

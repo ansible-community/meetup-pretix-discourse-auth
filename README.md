@@ -1,7 +1,7 @@
 # Discourse Auth for Pretix
 
-This repository contains the standalone `pretix-discourse-auth` plugin package.
-Install it on a Pretix host with `uv pip install pretix-discourse-auth`.
+This repository contains the standalone `ansible-pretix-discourse-auth` plugin package.
+Install it on a Pretix host with `uv pip install ansible-pretix-discourse-auth`.
 
 See the [canonical technical specification](https://docs.ansible.com/projects/meetup/en/latest/reference/pretix-discourse-auth-specification.html)
 for access policy, configuration, workflows, and deployment requirements.

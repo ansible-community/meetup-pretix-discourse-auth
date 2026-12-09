@@ -75,7 +75,7 @@ _CHECKOUT_STATE_KEYS = (
     "discourse_checkout_sso_next",
 )
 HTTP_USER_AGENT = (
-    "Ansible-pretix-discourse-auth/0.1.0 "
+    "ansible-pretix-discourse-auth/0.1.0 "
     "(+https://github.com/ansible-community/meetup-pretix-discourse-auth)"
 )
 

@@ -1,13 +1,13 @@
 Discourse Auth for Pretix
 =========================
 
-This repository contains the ``pretix-discourse-auth`` Pretix plugin, a
+This repository contains the ``ansible-pretix-discourse-auth`` Pretix plugin, a
 Discourse authentication backend for Pretix. The plugin is distributed as a
 standalone Python package and is installed on the Pretix host:
 
 .. code-block:: console
 
-   uv pip install pretix-discourse-auth
+   uv pip install ansible-pretix-discourse-auth
 
 For the current access policy, configuration, workflows, and deployment
 requirements, see the `canonical technical specification`_. The specification
