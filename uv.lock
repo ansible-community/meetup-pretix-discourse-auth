@@ -2327,7 +2327,7 @@ wheels = [
 ]
 
 [[package]]
-name = "pretix-discourse-auth"
+name = "ansible-pretix-discourse-auth"
 source = { editable = "." }
 dependencies = [
     { name = "requests" },
