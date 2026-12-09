@@ -7,7 +7,7 @@ standalone Python package and is installed on the Pretix host:
 
 .. code-block:: console
 
-   pip install pretix-discourse-auth
+   uv pip install pretix-discourse-auth
 
 For the current access policy, configuration, workflows, and deployment
 requirements, see the `canonical technical specification`_. The specification
@@ -18,6 +18,14 @@ operational guidance have one source of truth.
 
 Source code and issue tracking are available in the
 `GitHub repository <https://github.com/ansible-community/meetup-pretix-discourse-auth>`_.
+
+Development and testing
+-----------------------
+
+Local Pretix development, plugin testing and packaging, and Meetup provisioning
+instructions are maintained in the `Community Team contributing guides`_.
+
+.. _Community Team contributing guides: https://docs.ansible.com/projects/meetup/en/latest/community-team/contributing/index.html
 
 License
 -------

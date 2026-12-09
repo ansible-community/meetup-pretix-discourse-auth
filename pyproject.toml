@@ -8,6 +8,7 @@ keywords = ["pretix"]
 authors = [
     {name = "gundalow", email = "john@johnrbarker.com"},
 ]
+requires-python = ">=3.11"
 maintainers = [
     {name = "gundalow", email = "john@johnrbarker.com"},
 ]
@@ -15,6 +16,25 @@ maintainers = [
 dependencies = [
     "requests",
 ]
+
+[dependency-groups]
+dev = [
+    "black",
+    "flake8",
+    "isort",
+    "pretix",
+    "pytest>=8",
+    "pytest-cov>=5",
+    "pytest-django>=4.10",
+    "ruff",
+]
+
+[tool.ruff]
+line-length = 88
+
+[tool.ruff.lint]
+select = ["E", "F"]
+ignore = ["E501"]
 
 [project.entry-points."pretix.plugin"]
 pretix_discourse_auth = "pretix_discourse_auth:PretixPluginMeta"
